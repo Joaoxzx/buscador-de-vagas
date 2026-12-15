@@ -61,6 +61,7 @@ FONTES = {
     "email": True,          # alertas do LinkedIn e do Indeed
     "gupy": True,
     "github": True,
+    "coodesh": True,        # pelo sitemap público de vagas
     "remotar": False,       # desligado: junta anúncio de qualquer lugar sem conferir quem publica
     "programathor": False,  # desligado: quase não tem vaga júnior
 }
@@ -74,10 +75,14 @@ TERMOS_GUPY = [
     "desenvolvedor júnior",
     "estágio desenvolvimento",
     "estágio programação",
+    "desenvolvedor javascript",
+    "programador júnior",
+    "desenvolvedor de software júnior",
+    "trainee tecnologia",
 ]
 PAGINAS_GUPY = 3  # até 3 páginas de 12 vagas remotas por termo
 TERMOS_GUPY_FRANCA = ["desenvolvedor", "programador", "estágio"]  # presenciais e híbridas em Franca
-REPOS_GITHUB = ["backend-br/vagas"]
+REPOS_GITHUB = ["backend-br/vagas", "frontendbr/vagas", "react-brasil/vagas"]  # só os que podem ter vaga de Node/full stack JS
 PAGINAS_PROGRAMATHOR = [
     "https://programathor.com.br/jobs?expertise=J%C3%BAnior",
     "https://programathor.com.br/jobs?expertise=Est%C3%A1gio",
@@ -100,8 +105,11 @@ NIVEL_ALTO = re.compile(
 PLENO = re.compile(r"\b(pleno|pl|ii)\b", re.I)
 
 
+STACKS_PLENO = ("sua stack", "stack mista")
+
+
 def nivel_aceito(titulo, stack):
-    return not (PLENO.search(titulo) and not stack.startswith("sua stack"))
+    return not (PLENO.search(titulo) and not stack.startswith(STACKS_PLENO))
 # Título precisa ser de desenvolvimento
 DESENVOLVIMENTO = re.compile(
     r"desenvolv|developer|programador|programação|software|back.?end|full.?stack|\bti\b|sistemas",
@@ -150,10 +158,11 @@ def na_area(titulo):
 def classificar_stack(titulo, texto):
     """Devolve a etiqueta da stack, ou None quando a vaga é de outra linguagem e deve ficar de fora.
 
-    Estágio e trainee com outra linguagem ficam, porque nesses a empresa costuma ensinar.
+    Júnior, estágio e trainee com outra linguagem ficam: nesses a empresa costuma ensinar,
+    e quem decide se vale tentar é a triagem do Hermes.
     """
     if OUTRA_STACK.search(titulo) and not MINHA_STACK.search(titulo):
-        return "outra stack" if ESTAGIO.search(titulo) else None
+        return "outra stack" if NIVEL_JUNIOR.search(titulo) else None
     minha = MINHA_STACK.search(titulo) or MINHA_STACK.search(texto)
     outra = OUTRA_STACK.search(titulo) or OUTRA_STACK.search(texto)
     if minha and outra:
@@ -161,7 +170,7 @@ def classificar_stack(titulo, texto):
     if minha:
         return "sua stack ✅"
     if outra:
-        return "outra stack" if ESTAGIO.search(titulo) else None
+        return "outra stack" if NIVEL_JUNIOR.search(titulo) else None
     return "stack não informada"
 
 
@@ -271,7 +280,7 @@ def buscar_github():
             if not (remoto or em_franca) or SO_EXTERIOR.search(titulo):
                 continue
             stack = classificar_stack(titulo, (item.get("body") or "") + " " + " ".join(etiquetas))
-            if stack is None or (pleno and not junior and not stack.startswith("sua stack")):
+            if stack is None or (pleno and not junior and not stack.startswith(STACKS_PLENO)):
                 continue
             contratos = [c for c in ("CLT", "PJ", "Estágio") if c.lower() in etiquetas]
             vagas.append({
@@ -290,6 +299,112 @@ def buscar_github():
 
 def sem_tags(texto):
     return html.unescape(re.sub(r"<[^>]+>", " ", texto or "")).strip()
+
+
+SITEMAP_COODESH = "https://coodesh.com/sitemaps/jobs.xml"
+ARQUIVO_COODESH = PASTA / "coodesh_lidas.json"  # página já lida -> {lastmod, vaga aprovada ou null, validade}
+
+
+def vencida(validade, hoje):
+    """True se a data de validade (ISO, com ou sem fuso) já passou. Data ilegível conta como não vencida."""
+    try:
+        data = datetime.datetime.fromisoformat(validade) if validade else None
+    except ValueError:
+        return False
+    if data is None:
+        return False
+    if data.tzinfo is None:
+        data = data.replace(tzinfo=datetime.timezone.utc)
+    return data < hoje
+
+
+def buscar_coodesh():
+    """Coodesh pelo sitemap público de vagas (o robots.txt permite /jobs; a API deles pede login e é proibida).
+
+    O nome da vaga vem no link, então o filtro de título corta antes de abrir a página. Cada página traz
+    os dados em JSON-LD (JobPosting). Página já lida só é aberta de novo se o lastmod mudar; a vaga aprovada
+    fica guardada e volta em toda execução (quem evita repetir é a tabela de vistas), até vencer.
+    """
+    try:
+        sitemap = baixar(SITEMAP_COODESH)
+    except Exception as erro:
+        print(f"Coodesh falhou no sitemap: {erro}", file=sys.stderr)
+        return []
+    try:
+        lidas = json.loads(ARQUIVO_COODESH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        lidas = {}
+    hoje = datetime.datetime.now(datetime.timezone.utc)
+    vagas = []
+    for bloco in re.findall(r"<url>(.*?)</url>", sitemap, re.S):
+        url = re.search(r"<loc>\s*(https://coodesh\.com/jobs/[^<\s]+)\s*</loc>", bloco)
+        if not url:
+            continue
+        url = url.group(1)
+        lastmod = (re.search(r"<lastmod>([^<]+)</lastmod>", bloco) or [None, ""])[1]
+        guardada = lidas.get(url)
+        if isinstance(guardada, dict) and guardada.get("lastmod") == lastmod:
+            if guardada.get("vaga") and not vencida(guardada.get("validade", ""), hoje):
+                vagas.append(guardada["vaga"])
+            continue
+        titulo_link = re.sub(r"-\d+$", "", url.rsplit("/", 1)[-1]).replace("-", " ")
+        if NIVEL_ALTO.search(titulo_link) or not na_area(titulo_link):
+            lidas[url] = {"lastmod": lastmod, "vaga": None}
+            continue
+        try:
+            pagina = baixar(url)
+        except Exception as erro:
+            print(f"Coodesh falhou em {url}: {erro}", file=sys.stderr)
+            continue
+        time.sleep(2)  # sem pressa, para não sobrecarregar o site
+        lidas[url] = {"lastmod": lastmod, "vaga": None}
+        vaga = None
+        for bruto in re.findall(r'<script type="application/ld\+json">(.*?)</script>', pagina, re.S):
+            try:
+                dados = json.loads(bruto)
+            except ValueError:
+                continue
+            for item in dados.get("@graph", [dados]) if isinstance(dados, dict) else []:
+                if isinstance(item, dict) and item.get("@type") == "JobPosting":
+                    vaga = item
+        if not vaga:
+            continue
+        titulo = html.unescape(str(vaga.get("title", ""))).strip()
+        descricao = sem_tags(html.unescape(str(vaga.get("description", ""))))
+        if NIVEL_ALTO.search(titulo) or not na_area(titulo):
+            continue
+        validade = str(vaga.get("validThrough") or "")
+        if vencida(validade, hoje):
+            continue
+        endereco = (vaga.get("jobLocation") or {}).get("address") or {}
+        cidade = str(endereco.get("addressLocality") or "").strip()
+        remoto = vaga.get("jobLocationType") == "TELECOMMUTE" or bool(
+            re.search(r"remot|home.?office|100% online", titulo + " " + descricao[:600], re.I))
+        em_franca = cidade.lower() == "franca"
+        if not (remoto or em_franca):
+            continue
+        stack = classificar_stack(titulo, descricao)
+        if stack is None or not nivel_aceito(titulo, stack):
+            continue
+        tipos = {"FULL_TIME": "CLT ou PJ", "PART_TIME": "Meio período", "CONTRACTOR": "PJ", "INTERN": "Estágio"}
+        aprovada = {
+            "id": "coodesh:" + url.rsplit("-", 1)[-1],
+            "titulo": titulo,
+            "empresa": str((vaga.get("hiringOrganization") or {}).get("name", "")).strip(),
+            "local": "Remoto" if remoto else f"{cidade} (Coodesh)",
+            "tipo": tipos.get(str(vaga.get("employmentType")), "não informado"),
+            "url": url,
+            "fonte": "Coodesh",
+            "stack": stack,
+            "descricao": resumir_descricao(descricao),
+        }
+        lidas[url] = {"lastmod": lastmod, "vaga": aprovada, "validade": validade}
+        vagas.append(aprovada)
+    try:
+        ARQUIVO_COODESH.write_text(json.dumps(lidas), encoding="utf-8")
+    except OSError as erro:
+        print(f"Coodesh: não consegui guardar as páginas lidas: {erro}", file=sys.stderr)
+    return vagas
 
 
 def buscar_programathor():
@@ -424,7 +539,7 @@ def ler_alertas_email():
         imap.login(ARQUIVO_GMAIL_USUARIO.read_text().strip(), ARQUIVO_GMAIL_SENHA.read_text().strip())
         imap.select(pasta_todos_os_emails(imap), readonly=True)
         _, numeros = imap.search(None, "X-GM-RAW", f'"{BUSCA_EMAIL}"')
-        ids = numeros[0].split()[-30:]  # no máximo os 30 alertas mais recentes
+        ids = numeros[0].split()[-80:]  # no máximo os 80 alertas mais recentes (uns 13 alertas por dia x 3 dias, com folga)
         vagas = []
         for i in ids:
             _, dados = imap.fetch(i, "(BODY.PEEK[])")
@@ -475,7 +590,7 @@ GRUPOS = [
     ("sua stack", "🟢 Sua stack", 0x2ECC71),
     ("stack mista", "🟡 Stack mista: abra e veja os requisitos", 0xF1C40F),
     ("stack não informada", "⚪ Stack não informada: abra e veja os requisitos", 0x95A5A6),
-    ("outra stack", "🔵 Estágio de outra stack: a empresa costuma ensinar", 0x3498DB),
+    ("outra stack", "🔵 Júnior ou estágio de outra stack: a empresa costuma ensinar", 0x3498DB),
 ]
 LIMITE_CARTAO = 4000      # o Discord aceita até 4096 caracteres por cartão
 LIMITE_MENSAGEM = 5800    # e até 6000 somando os cartões de uma mensagem
@@ -535,7 +650,7 @@ def main():
 
     # a Gupy vem por último: quando a mesma vaga aparece em dois lugares, fica a versão com os dados da Gupy
     buscas = [("email", buscar_email), ("remotar", buscar_remotar), ("programathor", buscar_programathor),
-              ("github", buscar_github), ("gupy", buscar_gupy)]
+              ("github", buscar_github), ("coodesh", buscar_coodesh), ("gupy", buscar_gupy)]
     encontradas = {v["id"]: v for nome, buscar in buscas if FONTES[nome] for v in buscar()}
     vistas = {linha[0] for linha in banco.execute("SELECT id FROM vistas")}
     # algumas empresas publicam a mesma vaga várias vezes: mesma empresa + mesmo título conta como uma só
@@ -567,9 +682,10 @@ def main():
                 print(f"\n== {cartao['title']}\n{cartao['description']}")
         return
 
-    webhook = ARQUIVO_WEBHOOK.read_text().strip()
-    for mensagem in montar_mensagens(enviar_agora):
-        enviar(webhook, mensagem)
+    if "--sem-discord" not in sys.argv:
+        webhook = ARQUIVO_WEBHOOK.read_text().strip()
+        for mensagem in montar_mensagens(enviar_agora):
+            enviar(webhook, mensagem)
     banco.executemany(
         "INSERT OR IGNORE INTO vistas (id, fonte, titulo, empresa, url) VALUES (?, ?, ?, ?, ?)",
         [(v["id"], v["fonte"], v["titulo"], v["empresa"], v["url"]) for v in enviar_agora],
