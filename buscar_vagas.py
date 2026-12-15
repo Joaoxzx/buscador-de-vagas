@@ -72,14 +72,15 @@ TERMOS_GUPY = [
     "desenvolvedor full stack",
     "desenvolvedor node",
     "desenvolvedor typescript",
-    "desenvolvedor júnior",
-    "estágio desenvolvimento",
-    "estágio programação",
     "desenvolvedor javascript",
-    "programador júnior",
-    "desenvolvedor de software júnior",
-    "trainee tecnologia",
+    # A Gupy exige todas as palavras do termo: "estágio desenvolvimento" não acha nada e "estágio" acha todos.
+    # Aqui o termo é largo e quem separa o que é de desenvolvimento é na_area().
+    "júnior",
+    "estágio",
+    "estagiário",
+    "trainee",
 ]
+DIAS_MAXIMOS_GUPY = 180  # banco de talentos esquecido no ar (há anúncio de 2022) fica de fora
 PAGINAS_GUPY = 3  # até 3 páginas de 12 vagas remotas por termo
 TERMOS_GUPY_FRANCA = ["desenvolvedor", "programador", "estágio"]  # presenciais e híbridas em Franca
 REPOS_GITHUB = ["backend-br/vagas", "frontendbr/vagas", "react-brasil/vagas"]  # só os que podem ter vaga de Node/full stack JS
@@ -149,8 +150,13 @@ TIPOS_GUPY = {
 }
 
 
+# Estágio costuma ter título genérico ("Estágio em Tecnologia"): entra, e a triagem lê a descrição
+ESTAGIO_TI = re.compile(
+    r"tecnologia|inform[áa]tica|intelig[êe]ncia artificial|\bia\b|automa[çc][ãa]o|computa[çc][ãa]o", re.I)
+
+
 def na_area(titulo):
-    if not DESENVOLVIMENTO.search(titulo):
+    if not (DESENVOLVIMENTO.search(titulo) or (ESTAGIO.search(titulo) and ESTAGIO_TI.search(titulo))):
         return False
     return not (FORA_DA_AREA.search(titulo) and not BACK_OU_FULL.search(titulo))
 
@@ -214,6 +220,7 @@ def paginas_gupy():
 
 def buscar_gupy():
     vagas, acabou = [], set()
+    limite_gupy = (datetime.date.today() - datetime.timedelta(days=DIAS_MAXIMOS_GUPY)).isoformat()
     for termo, numero, url in paginas_gupy():
         if (termo, url.endswith("Franca")) in acabou:
             continue  # a busca anterior desse termo já mostrou todas as vagas
@@ -232,6 +239,8 @@ def buscar_gupy():
             remoto = v.get("workplaceType") == "remote"
             em_franca = (v.get("city") or "").strip().lower() == "franca"
             if not (remoto or em_franca):
+                continue
+            if (v.get("publishedDate") or "9999")[:10] < limite_gupy:
                 continue
             if NIVEL_ALTO.search(titulo) or not na_area(titulo):
                 continue
